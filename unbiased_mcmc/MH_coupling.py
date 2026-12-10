@@ -6,7 +6,7 @@ def _proposal_from_cholesky(current_state, cholesky_Sigma):
 	if cholesky_Sigma.ndim == 1:
 		noise = cholesky_Sigma * standard_noise
 	else:
-		noise = cholesky_Sigma @ standard_noise
+		noise = np.einsum("ij,j...->i...", cholesky_Sigma, standard_noise)
 	return current_state + noise
 
 
@@ -80,7 +80,7 @@ def reflection_maximal_coupling(
 	if cholesky_Sigma.ndim == 1:
 		delta = inv_cholesky_Sigma * (mu1 - mu2)
 	else:
-		delta = inv_cholesky_Sigma @ (mu1 - mu2)
+		delta = np.einsum("ij,j->i", inv_cholesky_Sigma, mu1 - mu2)
 
 	direction = delta / max(np.linalg.norm(delta), np.finfo(mu1.dtype).tiny)
 	log_ratio = (
@@ -99,8 +99,8 @@ def reflection_maximal_coupling(
 		proposal1 = mu1 + cholesky_Sigma * standard_normal
 		proposal2 = mu2 + cholesky_Sigma * reflected_normal
 	else:
-		proposal1 = mu1 + cholesky_Sigma @ standard_normal
-		proposal2 = mu2 + cholesky_Sigma @ reflected_normal
+		proposal1 = mu1 + np.einsum("ij,j->i", cholesky_Sigma, standard_normal)
+		proposal2 = mu2 + np.einsum("ij,j->i", cholesky_Sigma, reflected_normal)
 	return proposal1, proposal2
 
 

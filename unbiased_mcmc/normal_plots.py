@@ -1,5 +1,6 @@
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
@@ -154,36 +155,21 @@ def compare_estimators(
 		categories=["UPS", "SUPS", "IS"],
 		ordered=True,
 	)
-	true_value_label = pd.DataFrame(
-		{
-			"Estimator": ["IS"],
-			"Estimate": [true_value],
-			"label": ["True value"],
-		}
-	)
 	comparison_plot = (
 		p9.ggplot(plot_data, p9.aes(x="Estimator", y="Estimate"))
 		+ p9.geom_boxplot(width=0.6, fill="white", color="black", size=0.5)
 		+ p9.geom_hline(
 			yintercept=true_value,
 			linetype="dashed",
-			color="#b44b35",
+			color="black",
 			size=0.5,
-		)
-		+ p9.geom_text(
-			data=true_value_label,
-			mapping=p9.aes(x="Estimator", y="Estimate", label="label"),
-			inherit_aes=False,
-			ha="center",
-			va="bottom",
-			color="#b44b35",
-			size=18,
 		)
 		+ p9.labs(x="", y="", title=None)
 		+ p9.theme_classic(base_size=15)
 		+ p9.theme(
-			figure_size=(6, 4),
-			axis_text_x=p9.element_text(size=18),
+			figure_size=(12, 6),
+			axis_text=p9.element_text(size=40),
+			axis_title=p9.element_text(size=40),
 		)
 	)
 	results["plot"] = comparison_plot
@@ -365,72 +351,189 @@ def compare_estimators_mse_by_budget(
 		if min_exponent == max_exponent:
 			max_exponent += 1
 		cost_breaks = np.power(10.0, np.arange(min_exponent, max_exponent + 1))
-		shape_labels = {"UPS": "UPS", "SUPS": "SUPS", "IS": "IS"}
+		curve_labels = {"UPS": "UPS", "SUPS": "SUPS", "IS": "IS"}
 		if metric == "MSE":
 			for estimator, estimator_data in metric_data.groupby("Estimator"):
-				if len(estimator_data) >= 2:
+				if estimator_data["Cost"].nunique() >= 2:
 					slope = np.polyfit(
 						np.log10(estimator_data["Cost"]),
 						np.log10(estimator_data[metric]),
 						1,
 					)[0]
-					shape_labels[estimator] = f"{estimator} (slope={slope:.2f})"
+					curve_labels[estimator] = f"{estimator} (slope={slope:.2f})"
 		plot = (
 			p9.ggplot(
 				metric_data,
 				p9.aes(x="Cost", y=metric, group="Estimator"),
 			)
-			+ p9.geom_line(color="black")
-			+ p9.geom_point(p9.aes(shape="Estimator"), color="black", size=2)
-			+ p9.scale_shape_manual(
-				values={"UPS": "s", "SUPS": "o", "IS": "^"},
-				labels=shape_labels,
-			)
+			+ p9.geom_line(color="black", size=1.2)
+			+ p9.geom_point(shape="o", color="black", size=2)
 			+ p9.scale_x_log10(
 				breaks=cost_breaks,
-				limits=(cost_breaks[0], cost_breaks[-1]),
+				minor_breaks=[],
+				expand=(0.05, 0, 0.55, 0),
 			)
 			+ p9.scale_y_log10()
 			+ p9.labs(
 				x="Average cost",
 				y="",
-				shape="",
 			)
-			+ p9.theme_classic(base_size=11)
+			+ p9.theme_classic(base_size=15)
 			+ p9.theme(
-				figure_size=(6, 4),
-				axis_text_x=p9.element_text(size=14),
-				axis_title_x=p9.element_text(size=15),
+				figure_size=(12, 6),
+				axis_text=p9.element_text(size=40),
+				axis_title=p9.element_text(size=40),
 			)
 		)
-		label_data = metric_data.loc[
-			(metric_data["Estimator"] == "IS")
-			& metric_data["M"].isin([20, M_values[-1]])
-		].copy()
-		label_data["M_label"] = label_data["M"].map(
-			lambda value: "M=20" if value == 20 else str(value)
+		plot = _label_estimator_curves(
+			plot, metric_data, "Cost", metric, curve_labels,
+			lambda cost: cost * 10**0.07, log_y=True,
 		)
-		label_data["label_y"] = label_data[metric] * np.where(
-			np.arange(len(label_data)) % 2 == 0, 1.75, 1 / 1.75
-		)
-		plot += p9.geom_text(
-			data=label_data,
-			mapping=p9.aes(y="label_y", label="M_label"),
-			va="center",
-			size=15,
-			inherit_aes=True,
-			show_legend=False,
-		)
-		#if metric == "Bias squared":
-		plot += p9.theme(
-				legend_position=(0.02, 0.02) if metric == "MSE" else (0.02, 0.6),
-				legend_justification=(0, 0) if metric == "MSE" else (0, 1),
-				legend_text=p9.element_text(size=15),
-			)
-		#else:
-		#	plot += p9.theme(legend_position="none")
 		plots[metric] = plot
 	return {"data": results_data, "replicates": replicates, "plots": plots}
+
+
+def _label_estimator_curves(
+	plot, metric_data, x, metric, curve_labels, label_x, log_y=False, label_size=20,
+):
+	if metric_data.empty:
+		return plot
+	curve_ends = (
+		metric_data.sort_values(x).groupby("Estimator", observed=True).tail(1)
+		.sort_values(metric).copy()
+	)
+	curve_ends["curve_label"] = curve_ends["Estimator"].map(curve_labels)
+	values = metric_data[metric].to_numpy()
+	minimum_gap = 0.08 * (np.ptp(np.log10(values) if log_y else values) or 1.0)
+	ends = curve_ends[metric].to_numpy(dtype=float)
+	positions = np.log10(ends) if log_y else ends
+	# Enforce spacing in the coordinates used to display the labels.
+	label_positions = positions.copy()
+	for index in range(1, len(label_positions)):
+		label_positions[index] = max(label_positions[index], label_positions[index - 1] + minimum_gap)
+	moved = label_positions > positions
+	curve_ends["label_y"] = np.power(10.0, label_positions) if log_y else label_positions
+	curve_ends["label_x"] = label_x(curve_ends[x])
+	if moved.any():
+		plot += p9.geom_segment(
+			data=curve_ends.loc[moved],
+			mapping=p9.aes(x=x, y=metric, xend="label_x", yend="label_y"),
+			inherit_aes=False,
+			color="black",
+			size=0.35,
+		)
+	plot += p9.geom_text(
+		data=curve_ends,
+		mapping=p9.aes(x="label_x", y="label_y", label="curve_label"),
+		ha="left",
+		size=label_size,
+	)
+	return plot
+
+
+def compare_estimators_table(
+	lambda_grid,
+	m2,
+	sigma,
+	k_grid,
+	m_grid,
+	lag,
+	mean_init,
+	Sigma_init,
+	Sigma,
+	cholesky_Sigma,
+	inv_cholesky_Sigma,
+	log_target_path,
+	grad_log_target_path,
+	log_target0,
+	log_target1,
+	D,
+	d=2,
+	M=50,
+	nrep=100,
+	true_value=0.0,
+	n_workers=14,
+	scientific=True,
+):
+	"""Return one row per estimator for the Gaussian comparison table.
+
+	UPS and SUPS use normal-approximation intervals for the mean over replications.
+	For IS, apply the delta method to the mean of the independent ratio
+	estimates before taking its log. The error metrics still use the
+	individual log-ratio estimates at budget M_is.
+	Set ``scientific=False`` to return raw numeric values and interval tuples.
+	"""
+	if nrep < 2:
+		raise ValueError("nrep must be at least 2 to compute confidence intervals")
+
+	comparison = compare_estimators_mse_by_budget(
+		lambda_grid,
+		m2,
+		sigma,
+		k_grid,
+		m_grid,
+		lag,
+		mean_init,
+		Sigma_init,
+		Sigma,
+		cholesky_Sigma,
+		inv_cholesky_Sigma,
+		log_target_path,
+		grad_log_target_path,
+		log_target0,
+		log_target1,
+		D,
+		d,
+		M_values=(M,),
+		nrep=nrep,
+		true_value=true_value,
+		n_workers=n_workers,
+		make_plots=False,
+	)
+	table = comparison["data"].set_index("Estimator")
+	replicates = comparison["replicates"][M]
+	critical_value = NormalDist().inv_cdf(0.975)
+	intervals = {}
+	for method in ("UPS", "SUPS"):
+		values = replicates[method]
+		center = values.mean()
+		radius = critical_value * values.std(ddof=1) / np.sqrt(nrep)
+		intervals[method] = (center - radius, center + radius)
+
+	log_ratios = replicates["IS"]
+	log_scale = log_ratios.max()
+	ratios = np.exp(log_ratios - log_scale)
+	mean_ratio = ratios.mean()
+	center = log_scale + np.log(mean_ratio)
+	radius = critical_value * ratios.std(ddof=1) / (np.sqrt(nrep) * mean_ratio)
+	intervals["IS"] = (center - radius, center + radius)
+
+	table["95% CI"] = pd.Series(intervals)
+	table["MSE × Cost"] = table["MSE"] * table["Cost"]
+	ups_inefficiency = table.at["UPS", "MSE × Cost"]
+	table["Efficiency gain (%)"] = np.nan
+	if ups_inefficiency > 0:
+		table["Efficiency gain (%)"] = 100 * (1 - table["MSE × Cost"] / ups_inefficiency)
+	table.at["UPS", "Efficiency gain (%)"] = 0.0
+	table = table[
+		[
+			"Bias squared",
+			"Variance",
+			"MSE",
+			"95% CI",
+			"MSE × Cost",
+			"Efficiency gain (%)",
+			"Cost",
+			"M_is",
+		]
+	]
+	if scientific:
+		for column in table.columns.drop("95% CI"):
+			table[column] = table[column].map("{:.3e}".format)
+		table["95% CI"] = table["95% CI"].map(
+			lambda bounds: "[{:.3e}, {:.3e}]".format(*bounds)
+		)
+	return table
 
 
 def plot_mse_by_alpha(
@@ -540,24 +643,23 @@ def plot_mse_by_alpha(
 			results_data,
 			p9.aes(x="alpha", y="MSE", group="Estimator"),
 		)
-		+ p9.geom_line(color="black")
-		+ p9.geom_point(p9.aes(shape="Estimator"), color="black", size=2)
-		+ p9.scale_shape_manual(
-			values={"UPS": "s", "SUPS": "o", "IS": "^"},
-			labels={"UPS": "UPS", "SUPS": "SUPS", "IS": "IS"},
-		)
-		+ p9.scale_x_continuous(breaks=list(alpha_values))
-		+ p9.scale_y_log10()
-		+ p9.labs(x=r"$\alpha$", y="MSE", shape="")
-		+ p9.theme_classic(base_size=11)
+		+ p9.geom_line(color="black", size=1.2)
+		+ p9.geom_point(shape="o", color="black", size=2)
+		+ p9.scale_x_continuous(breaks=list(alpha_values), expand=(0.05, 0, 0.55, 0))
+		+ p9.scale_y_log10(minor_breaks=[])
+		+ p9.labs(x=r"$\alpha$", y="")
+		+ p9.theme_classic(base_size=15)
 		+ p9.theme(
-			figure_size=(6, 4),
-			legend_position=(0.98, 0.02),
-			legend_justification=(1, 0),
-			legend_text=p9.element_text(size=15),
-			axis_text_x=p9.element_text(size=14),
-			axis_title_x=p9.element_text(size=15),
+			figure_size=(12, 6),
+			axis_text=p9.element_text(size=40),
+			axis_title=p9.element_text(size=40),
 		)
+	)
+	plot = _label_estimator_curves(
+		plot, results_data.loc[results_data["MSE"] > 0], "alpha", "MSE",
+		{"UPS": "UPS", "SUPS": "SUPS", "IS": "IS"},
+		lambda alpha: alpha + 0.02 * (np.ptp(alpha_values) or 1.0),
+		log_y=True,
 	)
 	return {"data": results_data, "plot": plot, "by_alpha": alpha_results}
 
@@ -566,8 +668,8 @@ def compare_estimators_mse_by_dimension(
 	lambda_grid,
 	log_target0,
 	log_target1,
-	dimensions=(2, 4, 8, 16, 32),
-	M_by_dimension= {2: 50, 4: 100, 8: 200, 16: 500, 32: 1000},
+	dimensions,
+	M_by_dimension,
 	alpha=3.0,
 	nrep=50,
 	lag=1,
@@ -578,7 +680,7 @@ def compare_estimators_mse_by_dimension(
 	n_moments=100,
 	n_workers=14,
 ):
-	"""Compare SUPS and IS error metrics against dimension for Gaussian shifts.
+	"""Simulate UPS, SUPS, and IS error metrics by dimension for Gaussian shifts.
 
 	The mean shift is ``alpha * ones(d)``. Each dimension uses its corresponding
 	budget from ``M_by_dimension``. The IS sample count is set by the average
@@ -589,8 +691,6 @@ def compare_estimators_mse_by_dimension(
 	dimension_results = {}
 	for dimension in dimensions:
 		d = int(dimension)
-		if d not in M_by_dimension:
-			raise ValueError(f"Missing M budget for dimension d={d}")
 		M = int(M_by_dimension[d])
 		D = alpha * np.ones(d)
 		Sigma = np.eye(d)
@@ -680,9 +780,16 @@ def compare_estimators_mse_by_dimension(
 		categories=["UPS", "SUPS", "IS"],
 		ordered=True,
 	)
+	return {"data": results_data, "by_dimension": dimension_results}
+
+
+def plot_estimators_mse_by_dimension(results, budget_schedule=None):
+	"""Plot dimension comparison metrics, labeling the x-axis for power budgets."""
+	results_data = results["data"]
+	dimensions = sorted(results_data["Dimension"].unique())
 	plots = {}
 	for metric in ("Bias squared", "Variance", "MSE"):
-		metric_data = results_data.loc[results_data[metric] > 0].copy()
+		metric_data = results_data.loc[results_data[metric] > 0]
 		plot = (
 			p9.ggplot(
 				metric_data,
@@ -690,34 +797,30 @@ def compare_estimators_mse_by_dimension(
 					x="Dimension",
 					y=metric,
 					group="Estimator",
-					shape="Estimator",
 				),
 			)
-			+ p9.geom_line(color="black")
-			+ p9.geom_point(color="black", size=2)
-			+ p9.scale_shape_manual(
-				values={"UPS": "s", "SUPS": "o", "IS": "^"},
-				limits=["UPS", "SUPS", "IS"],
-			)
-			+ p9.scale_x_continuous(breaks=list(dimensions))
+			+ p9.geom_line(color="black", size=1.2)
+			+ p9.geom_point(shape="o", color="black", size=2)
+			+ p9.scale_x_continuous(breaks=list(dimensions), expand=(0.05, 0, 0.55, 0))
 			+ p9.scale_y_log10()
-			+ p9.labs(x="Dimension", y=metric, shape="")
-			+ p9.theme_classic(base_size=11)
+			+ p9.labs(x="Dimension" if budget_schedule == "power" else "", y="")
+			+ p9.theme_classic(base_size=15)
 			+ p9.theme(
-				figure_size=(6, 4),
-				axis_text_x=p9.element_text(size=14),
-				axis_title_x=p9.element_text(size=15),
-				legend_text=p9.element_text(size=15),
-				legend_position=(0.98, 0.02),
-				legend_justification=(1, 0),
+				figure_size=(12, 6),
+				axis_text=p9.element_text(size=40),
+				axis_title_x=p9.element_text(size=40),
 			)
 		)
-		plots[metric] = plot
-	return {
-		"data": results_data,
-		"plots": plots,
-		"by_dimension": dimension_results,
-	}
+		if budget_schedule != "power":
+			plot += p9.theme(axis_text_x=p9.element_blank())
+		plots[metric] = _label_estimator_curves(
+			plot, metric_data, "Dimension", metric,
+			{"UPS": "UPS", "SUPS": "SUPS", "IS": "IS"},
+			lambda dimension: dimension + 0.02 * (np.ptp(dimensions) or 1.0),
+			log_y=True,
+			label_size=25,
+		)
+	return plots
 
 
 def plot_E_lambda_over_q(
@@ -810,9 +913,10 @@ def plot_E_lambda_over_q(
 		+ p9.labs(x=r"$\lambda$", y="", title=None)
 		+ p9.theme_classic(base_size=15)
 		+ p9.theme(
-			figure_size=(6, 4),
-			axis_text_x=p9.element_text(size=15),
-			axis_title_x=p9.element_text(size=15),
+			figure_size=(12, 6),
+			axis_text=p9.element_text(size=40),
+			axis_title=p9.element_text(size=40),
+			strip_text=p9.element_text(size=40),
 			panel_background=p9.element_rect(fill="white", color="white"),
 			plot_background=p9.element_rect(fill="white", color="white"),
 		)

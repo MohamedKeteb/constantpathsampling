@@ -130,13 +130,13 @@ def plot_km_grid(results, lambda_grid):
 		+ p9.labs(x=r"$\lambda$", y="", color="")
 		+ p9.theme_classic(base_size=15)
 		+ p9.theme(
-			figure_size=(5, 3),
+			figure_size=(12, 6),
 			legend_position=(0.02, 0.98),
 			legend_justification=(0, 1),
 			legend_direction="horizontal",
-			legend_text=p9.element_text(size=15),
-			axis_text_x=p9.element_text(size=15),
-			axis_title_x=p9.element_text(size=15),
+			legend_text=p9.element_text(size=40),
+			axis_text=p9.element_text(size=40),
+			axis_title=p9.element_text(size=40),
 			plot_background=p9.element_rect(fill="white", color="white"),
 			panel_background=p9.element_rect(fill="white", color="white"),
 		)
@@ -230,11 +230,12 @@ def plot_m1_m2(results, lambda_grid):
 		+ p9.labs(x=r"$\lambda$", y="")
 		+ p9.theme_classic(base_size=15)
 		+ p9.theme(
-			figure_size=(5, 3),
+			figure_size=(12, 6),
 			strip_background=p9.element_blank(),
-			strip_text=p9.element_text(size=15),
-			axis_text_x=p9.element_text(size=15),
-			axis_title_x=p9.element_text(size=15),
+			strip_text=p9.element_text(size=40),
+			axis_text=p9.element_text(size=40),
+			axis_text_y=p9.element_text(size=30),
+			axis_title=p9.element_text(size=40),
 			axis_title_y=p9.element_blank(),
 			panel_background=p9.element_rect(fill="white", color="white"),
 			plot_background=p9.element_rect(fill="white", color="white"),
