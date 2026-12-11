@@ -50,6 +50,21 @@ def make_logistic_cv_path(X, y, hold_out):
     return log_pi_lambda, dlog_pi_lambda
 
 
+def _draw_prior_precision(abs_beta, b, rng):
+    """Draw the Laplace prior precision using a stable inverse-Gaussian root."""
+    rate = b * np.asarray(abs_beta)
+    normal_sq = (b * rng.standard_normal(rate.shape)) ** 2
+    with np.errstate(divide="ignore"):
+        # Rationalize the smaller root to avoid cancellation as beta tends to zero.
+        root = 2.0 / (2.0 * rate + normal_sq + np.sqrt(normal_sq * (normal_sq + 4.0 * rate)))
+        scaled_root = np.multiply(rate, root, where=rate != 0, out=np.zeros_like(rate))
+    use_larger_root = rng.random(rate.shape) * (1.0 + scaled_root) > 1.0
+    # At beta = 0 the smaller root already is the reciprocal gamma draw.
+    return np.divide(
+        root, scaled_root**2, where=use_larger_root, out=np.array(root),
+    )
+
+
 def make_pgg_laplace_step(X, y, lam, hold_out):
     """Build one Gibbs transition for the logistic path with Laplace priors."""
     X_lam = np.array(X, dtype=float, copy=True)
@@ -76,19 +91,7 @@ def make_pgg_laplace_step(X, y, lam, hold_out):
             h=1.0, z=np.abs(X_lam @ beta), method="devroye", random_state=rng
         )
 
-        # Draw prior precisions. NumPy's Wald arguments are mean and shape.
-        abs_beta = np.abs(beta)
-        nonzero = abs_beta > 0.0
-        u = np.empty(p)
-        u[nonzero] = rng.wald(
-            mean=1.0 / (b * abs_beta[nonzero]),
-            scale=1.0 / b**2,
-        )
-
-        # At beta = 0, draw the latent variance and take its reciprocal.
-        u[~nonzero] = 1.0 / rng.gamma(
-            shape=0.5, scale=2.0 * b**2, size=np.count_nonzero(~nonzero)
-        )
+        u = _draw_prior_precision(np.abs(beta), b, rng)
 
         # Sample from the Gaussian conditional using its precision factor.
         Q = X_lam.T @ (omega[:, None] * X_lam)
@@ -156,9 +159,7 @@ def _couple_pg(left_tilt, right_tilt, rng):
 
 def _couple_prior_precision(left_abs_beta, right_abs_beta, b, rng):
     def draw(abs_beta):
-        if abs_beta == 0.0:
-            return 1.0 / rng.gamma(shape=0.5, scale=2.0 * b**2)
-        return rng.wald(mean=1.0 / (b * abs_beta), scale=1.0 / b**2)
+        return float(_draw_prior_precision(abs_beta, b, rng))
 
     if left_abs_beta == right_abs_beta:
         value = draw(left_abs_beta)
@@ -318,19 +319,16 @@ def make_coupled_pgg_laplace_step(X, y, lam=1.0, hold_out=()):
 
 def sample_pgg_laplace_meeting_times(
     X, y, beta0, beta_tilde0, n_rep=200, max_steps=1_000,
-    lam=1.0, hold_out=(), lag=1, seed=None, *, return_scenarios=False,
+    lam=1.0, hold_out=(), seed=None, *, return_scenarios=False,
 ):
     """Return meeting times and an indicator of observed meetings.
 
-    With lag=1, compare beta[t] with beta_tilde[t - 1].
-    With lag=0, compare both states at the same iteration.
+    Compare beta[t] with beta_tilde[t - 1].
     For a censored run, time is max_steps and observed is False.
     With return_scenarios=True, also return one scenario per run.
     """
-    if lag not in (0, 1):
-        raise ValueError("lag must be 0 or 1.")
-    if max_steps < lag:
-        raise ValueError("max_steps must be at least lag.")
+    if max_steps < 1:
+        raise ValueError("max_steps must be at least 1.")
 
     p = np.asarray(X).shape[1]
     beta0 = np.asarray(beta0, dtype=float)
@@ -349,10 +347,9 @@ def sample_pgg_laplace_meeting_times(
         beta = beta0.copy()
         beta_tilde = beta_tilde0.copy()
         diagnostic = {"scenario": None}
-        if lag == 1:
-            beta = single_step(beta, rng)
+        beta = single_step(beta, rng)
 
-        for t in range(lag, max_steps + 1):
+        for t in range(1, max_steps + 1):
             if np.array_equal(beta, beta_tilde):
                 times[rep] = t
                 observed[rep] = True
@@ -401,7 +398,6 @@ def plot_pgg_laplace_meeting_times(
         max_steps=max_steps,
         lam=lam,
         hold_out=hold_out,
-        lag=1,
         seed=seed,
         return_scenarios=True,
     )
@@ -565,56 +561,86 @@ def reference_pgg_loo(X, y, *, atol=1e-5, max_order=32):
     raise RuntimeError("LOO quadrature did not stabilize. Increase max_order or supply a reference.")
 
 
-def plot_sups_loo_log_mse(
-    X, y, lambda_grid, M_grid, k_grid, m_grid, nrep=100, *,
-    nrep_index=1, lag=1, N_pilot=10, reference=None, rng=None,
+def compute_sups_loo_log_mse(
+    X, y, lambda_grid, M_grid, nrep=100, *,
+    nrep_index=1, N_pilot=10, n_tune=100, reference=None, rng=None,
 ):
-    """Plot log-MSE for the mean negative LOO log score versus log mean cost.
-
-    reference, if provided, contains pointwise log p(y_i | y_-i).
-    Each repetition averages nrep_index independent uniform index draws
-    with replacement. M is the production budget per index draw.
-    The same index draws are reused across budgets.
-    Return the summary and the per-repetition estimates as DataFrames.
-    """
-    from experiments.CV_umcmc import SUPS_estimator
-
-    X = np.asarray(X, dtype=float)
-    if X.ndim != 2 or len(X) < 2:
-        raise ValueError("X must contain at least two observations.")
-    budgets = np.asarray(M_grid)
-    if budgets.ndim != 1 or not budgets.size or not np.issubdtype(budgets.dtype, np.integer):
-        raise ValueError("M_grid must be a non-empty vector of integer budgets.")
-    if np.any(budgets < np.size(lambda_grid) - 1):
-        raise ValueError("Every budget must be at least the number of bins.")
-    if not isinstance(nrep, (int, np.integer)) or nrep < 1:
-        raise ValueError("nrep must be a positive integer.")
-    if not isinstance(nrep_index, (int, np.integer)) or nrep_index < 1:
-        raise ValueError("nrep_index must be a positive integer.")
-
-    reference = reference_pgg_loo(X, y) if reference is None else np.asarray(reference, dtype=float)
-    if reference.shape != (len(X),) or not np.isfinite(reference).all():
-        raise ValueError("reference must contain one finite predictive log score per row.")
-    target = -float(reference.mean())
+    """Estimate the MSE of the mean negative LOO score using uniform index draws with replacement."""
     rng = np.random.default_rng(rng)
     indices = rng.integers(len(X), size=(nrep, nrep_index))
+    return _compute_sups_loo_mse(
+        X, y, lambda_grid, M_grid, indices, N_pilot, n_tune, reference, rng,
+    )
 
+
+def compute_sups_full_loo_log_mse(
+    X, y, lambda_grid, M_grid, nrep=100, *,
+    N_pilot=10, n_tune=100, reference=None, rng=None,
+):
+    """Estimate the mean negative LOO log score over all observations per repetition."""
+    rng = np.random.default_rng(rng)
+    indices = np.broadcast_to(np.arange(len(X)), (nrep, len(X)))
+    return _compute_sups_loo_mse(
+        X, y, lambda_grid, M_grid, indices, N_pilot, n_tune, reference, rng,
+        show_index_progress=True,
+    )
+
+
+def _compute_sups_loo_mse(
+    X, y, lambda_grid, M_grid, indices, N_pilot, n_tune, reference, rng,
+    *, show_index_progress=False,
+):
+    from experiments.CV_umcmc import SUPS_estimator, estimate_sups_sigma, tune_km_grid
+    from unbiased_mcmc.SUPS import neyman_allocation
+
+    X = np.asarray(X, dtype=float)
+    budgets = np.asarray(M_grid)
+    reference = reference_pgg_loo(X, y) if reference is None else np.asarray(reference, dtype=float)
+    target = -float(reference.mean())
+
+    tuning_by_index = {}
+    sigma_by_index = {}
+    budget_by_index_and_M = {}
     rows = []
     for M in np.unique(budgets):
         for rep, held_out_indices in enumerate(
             tqdm(indices, desc=f"M = {M}", unit="rep")
         ):
-            negative_sups = np.empty(nrep_index)
+            integrals = np.empty(held_out_indices.size)
             total_cost = 0
-            for draw, index in enumerate(held_out_indices):
-                integral, cost = SUPS_estimator(
-                    X, y, hold_out=[index], lambda_grid=lambda_grid, M=M,
-                    k_grid=k_grid, m_grid=m_grid, lag=lag, N_pilot=N_pilot, rng=rng,
+            index_draws = held_out_indices
+            if show_index_progress:
+                index_draws = tqdm(
+                    held_out_indices, desc=f"Indexes (rep {rep + 1})",
+                    unit="index", leave=False,
                 )
-                negative_sups[draw] = -integral
+            for draw, index in enumerate(index_draws):
+                if index not in tuning_by_index:
+                    tuning = tune_km_grid(
+                        X, y, hold_out=[index], lambda_grid=lambda_grid,
+                        nrep=n_tune, rng=rng,
+                    )
+                    tuning_by_index[index] = (tuning["k_grid"], tuning["m_grid"])
+                k_grid, m_grid = tuning_by_index[index]
+                if index not in sigma_by_index:
+                    sigma_by_index[index], _ = estimate_sups_sigma(
+                        X, y, hold_out=[index], lambda_grid=lambda_grid,
+                        k_grid=k_grid, m_grid=m_grid, N_pilot=N_pilot, rng=rng,
+                    )
+                key = (index, M)
+                if key not in budget_by_index_and_M:
+                    budget_by_index_and_M[key] = neyman_allocation(
+                        lambda_grid, sigma_by_index[index], M,
+                    )
+                integral, cost = SUPS_estimator(
+                    X, y, hold_out=[index], lambda_grid=lambda_grid,
+                    budget=budget_by_index_and_M[key],
+                    k_grid=k_grid, m_grid=m_grid, rng=rng,
+                )
+                integrals[draw] = integral
                 total_cost += cost
             rows.append((
-                M, rep, tuple(held_out_indices.tolist()), negative_sups.mean(),
+                M, rep, tuple(held_out_indices.tolist()), -integrals.mean(),
                 -reference[held_out_indices].mean(), total_cost,
             ))
 
@@ -631,23 +657,113 @@ def plot_sups_loo_log_mse(
         mean_cost=("cost", "mean"),
     )
     summary["reference_score"] = target
-    with np.errstate(divide="ignore"):
-        summary["log_mse"] = np.log(summary["mse"])
-        summary["pointwise_log_mse"] = np.log(summary["pointwise_mse"])
-        summary["log_mean_cost"] = np.log(summary["mean_cost"])
+    return summary, runs, tuning_by_index
 
-    plot_data = summary[np.isfinite(summary["log_mse"])]
+
+def plot_sups_loo_mse(summary):
+    """Plot MSE against mean production cost on logarithmic axes."""
+    plot_data = summary.loc[
+        np.isfinite(summary["mean_cost"]) & (summary["mean_cost"] > 0)
+        & np.isfinite(summary["mse"]) & (summary["mse"] > 0)
+    ]
+    cost_breaks = None
+    if not plot_data.empty:
+        min_exponent = int(np.floor(np.log10(plot_data["mean_cost"].min())))
+        max_exponent = int(np.ceil(np.log10(plot_data["mean_cost"].max())))
+        if min_exponent == max_exponent:
+            max_exponent += 1
+        cost_breaks = np.power(10.0, np.arange(min_exponent, max_exponent + 1))
     plot = (
-        p9.ggplot(plot_data, p9.aes(x="log_mean_cost", y="log_mse"))
-        + p9.labs(x="Log mean cost", y="Log MSE")
-        + _meeting_plot_theme()
+        p9.ggplot(plot_data, p9.aes(x="mean_cost", y="mse"))
+        + p9.scale_x_log10(breaks=cost_breaks, minor_breaks=[], expand=(0.05, 0, 0.55, 0))
+        + p9.scale_y_log10()
+        + p9.labs(x="Average cost", y="")
+        + p9.theme_classic(base_size=15)
+        + p9.theme(
+            figure_size=(12, 6),
+            axis_text=p9.element_text(size=40),
+            axis_title=p9.element_text(size=40),
+        )
     )
     if len(plot_data) > 1:
         plot += p9.geom_line(color="black")
     if len(plot_data):
         plot += p9.geom_point(color="black")
     else:
-        plot += p9.annotate("text", x=1, y=0, label="MSE is zero for all budgets")
-    plot.show()
+        plot += p9.annotate("text", x=1, y=1, label="No positive finite cost and MSE pairs")
+    return plot
 
-    return summary, runs
+
+def compute_sups_loo_log_scores(
+    X, y, indices, lambda_grid, M, *, nrep=1, N_pilot=10, n_tune=100, rng=None,
+):
+    """Estimate nrep LOO log scores per index and budget.
+
+    M can be a single production budget or a sequence of budgets. Tuning and
+    pilot draws are shared across budgets for each index.
+    """
+    from experiments.CV_umcmc import SUPS_estimator, estimate_sups_sigma, tune_km_grid
+    from unbiased_mcmc.SUPS import neyman_allocation
+
+    rng = np.random.default_rng(rng)
+    budgets = np.unique(np.atleast_1d(M))
+    rows = []
+    for index in tqdm(sorted(set(indices)), desc="SUPS LOO", unit="index"):
+        tuning = tune_km_grid(
+            X, y, [index], lambda_grid, nrep=n_tune, rng=rng,
+        )
+        k_grid, m_grid = tuning["k_grid"], tuning["m_grid"]
+        sigma, pilot_cost = estimate_sups_sigma(
+            X, y, [index], lambda_grid, k_grid, m_grid, N_pilot=N_pilot, rng=rng,
+        )
+        for total_budget in budgets:
+            budget = neyman_allocation(lambda_grid, sigma, total_budget)
+            for rep in range(nrep):
+                integral, production_cost = SUPS_estimator(
+                    X, y, [index], lambda_grid, budget, k_grid, m_grid, rng=rng,
+                )
+                # Record the shared pilot cost once for this index.
+                rows.append((
+                    index, total_budget, rep, integral - np.log(2.0),
+                    pilot_cost, production_cost,
+                ))
+                pilot_cost = 0
+
+    return pd.DataFrame(
+        rows, columns=["index", "M", "rep", "log_score", "pilot_cost", "production_cost"],
+    )
+
+
+def plot_sups_loo_log_score_boxplots(scores, reference):
+    """Plot estimated minus reference LOO log scores by index and budget."""
+    reference = np.asarray(reference, dtype=float)
+
+    def scientific_labels(values):
+        labels = []
+        for value in values:
+            if value == 0:
+                labels.append("0")
+            else:
+                coefficient, exponent = f"{value:.2e}".split("e")
+                labels.append(rf"${float(coefficient):g}\times 10^{{{int(exponent)}}}$")
+        return labels
+
+    plots = {}
+    for M, budget_scores in scores.groupby("M", observed=True):
+        plot_data = budget_scores.copy()
+        plot_data["error"] = plot_data["log_score"] - reference[plot_data["index"].to_numpy(dtype=int)]
+        plot_data["index"] = pd.Categorical(plot_data["index"], ordered=True)
+        plots[M] = (
+            p9.ggplot(plot_data, p9.aes(x="index", y="error"))
+            + p9.geom_hline(yintercept=0, linetype="dashed", color="black", size=0.5)
+            + p9.geom_boxplot(width=0.6, fill="white", color="black", size=0.5)
+            + p9.scale_y_continuous(labels=scientific_labels)
+            + p9.labs(x="Index", y="")
+            + _meeting_plot_theme()
+            + p9.theme(
+                figure_size=(12, 6),
+                axis_text=p9.element_text(size=40),
+                axis_title=p9.element_text(size=40),
+            )
+        )
+    return plots

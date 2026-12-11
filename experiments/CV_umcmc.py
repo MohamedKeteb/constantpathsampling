@@ -8,14 +8,7 @@ from experiments.bayesian_cv import (
     make_logistic_cv_path,
     make_pgg_laplace_step,
 )
-from unbiased_mcmc.SUPS import neyman_allocation
 from unbiased_mcmc.umcmc import coupled_chain, unbiased_estimator
-
-
-def _integer(value, name, minimum):
-    if not isinstance(value, (int, np.integer)) or value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}.")
-    return int(value)
 
 
 def _make_umcmc_kernels(X, y, hold_out, lam, rng):
@@ -37,77 +30,39 @@ def _make_umcmc_kernels(X, y, hold_out, lam, rng):
     return kernel, coupled_kernel, initial
 
 
-def _validate_data(X, y):
+def E_lambda(lam, X, y, hold_out, k, m, *, lag=1, rng=None):
+    """Estimate the path integrand and return its Gibbs transition cost."""
     X = np.asarray(X, dtype=float)
     y = np.asarray(y, dtype=float)
-    if X.ndim != 2 or min(X.shape) == 0 or not np.isfinite(X).all():
-        raise ValueError("X must be a non-empty, finite design matrix.")
-    if y.shape != (X.shape[0],) or not np.isin(y, [0, 1]).all():
-        raise ValueError("y must be a vector of binary responses matching X.")
-    return X, y
-
-
-def _make_E_lambda(X, y, hold_out):
-    X, y = _validate_data(X, y)
+    rng = np.random.default_rng(rng)
     _, dlog_pi_lambda = make_logistic_cv_path(X, y, hold_out)
-
-    def evaluate(lam, k, m, lag, rng):
-        kernel, coupled_kernel, initial = _make_umcmc_kernels(X, y, hold_out, lam, rng)
-
-        def observables(beta):
-            return dlog_pi_lambda(beta, lam)
-
-        result = unbiased_estimator(
-            kernel, coupled_kernel, initial, h=[observables], k=k, m=m, lag=lag,
-        )
-        return float(result["uestimator"][0]), int(result["cost"])
-
-    return evaluate
+    kernel, coupled_kernel, initial = _make_umcmc_kernels(X, y, hold_out, lam, rng)
+    result = unbiased_estimator(
+        kernel, coupled_kernel, initial,
+        h=[lambda beta: dlog_pi_lambda(beta, lam)], k=k, m=m, lag=lag,
+    )
+    return float(result["uestimator"][0]), int(result["cost"])
 
 
-def E_lambda(lam, X, y, hold_out, k, m, lag=1, *, rng=None):
-    """Estimate E_pi_lambda[d_lambda log pi_tilde_lambda] and return its cost.
-
-    Both chains start at zero. Cost counts marginal Gibbs transitions,
-    with two for a coupled step before meeting.
-    """
-    if not 0 <= lam <= 1:
-        raise ValueError("lam must be in [0, 1].")
-    k = _integer(k, "k", 0)
-    m = _integer(m, "m", k)
-    lag = _integer(lag, "lag", 1)
-    return _make_E_lambda(X, y, hold_out)(lam, k, m, lag, np.random.default_rng(rng))
-
-
-def _grid_values(value, grid, name, minimum):
-    values = np.asarray(value)
-    if values.ndim == 0:
-        values = np.repeat(values, grid.size)
-    if values.shape != grid.shape:
-        raise ValueError(f"{name} must be a scalar or have one value per grid point.")
-    return np.array([_integer(item, name, minimum) for item in values])
-
-
-def tune_km_grid(X, y, hold_out, lambda_grid, lag=1, nrep=100, *, rng=None):
+def tune_km_grid(X, y, hold_out, lambda_grid, nrep=100, *, rng=None):
     """Tune k and m using the same meeting-time rule as the Gaussian example.
 
     Return the grids, mean meeting times, and a DataFrame compatible with
     unbiased_mcmc.tune_umcmc.plot_km_grid. Each run continues until meeting.
     """
-    X, y = _validate_data(X, y)
+    X = np.asarray(X, dtype=float)
+    y = np.asarray(y, dtype=float)
     grid = np.asarray(lambda_grid, dtype=float)
     if (grid.ndim != 1 or grid.size == 0 or not np.isfinite(grid).all()
             or np.any((grid < 0) | (grid > 1)) or np.any(np.diff(grid) <= 0)):
         raise ValueError("lambda_grid must be a strictly increasing grid in [0, 1].")
-    lags = _grid_values(lag, grid, "lag", 1)
-    nrep = _integer(nrep, "nrep", 1)
     rng = np.random.default_rng(rng)
     meeting_times = np.empty((grid.size, nrep), dtype=int)
 
-    for index, (lam, lag_lam) in enumerate(zip(grid, lags)):
+    for index, lam in enumerate(grid):
         kernel, coupled_kernel, initial = _make_umcmc_kernels(X, y, hold_out, lam, rng)
         for rep in range(nrep):
-            result = coupled_chain(kernel, coupled_kernel, initial, k=0, lag=lag_lam)
+            result = coupled_chain(kernel, coupled_kernel, initial, k=0, lag=1)
             meeting_times[index, rep] = result["meetingtime"]
 
     k_grid = np.floor(np.quantile(meeting_times, 0.99, axis=1)).astype(int)
@@ -128,68 +83,68 @@ def tune_km_grid(X, y, hold_out, lambda_grid, lag=1, nrep=100, *, rng=None):
     }
 
 
-def SUPS_estimator(
-    X, y, hold_out, lambda_grid, M, k_grid, m_grid, lag=1, *,
-    N_pilot=10, rng=None, return_details=False,
-):
-    """Estimate the path integral with uniform draws and Neyman allocation.
-
-    M counts production estimates. Each bin gets N_pilot separate estimates
-    to learn its standard deviation. The returned cost includes both stages.
-    Tuning values are scalars or arrays indexed by the nearest grid point,
-    as in unbiased_mcmc.UPS.E_lambda.
-    """
+def _sample_sups_bins(X, y, hold_out, lambda_grid, counts, k_grid, m_grid, rng, *, lag=1):
     grid = np.asarray(lambda_grid, dtype=float)
-    if (grid.ndim != 1 or grid.size < 2 or not np.isfinite(grid).all()
-            or grid[0] != 0 or grid[-1] != 1 or np.any(np.diff(grid) <= 0)):
-        raise ValueError("lambda_grid must be strictly increasing from 0 to 1.")
-    widths = np.diff(grid)
-    M = _integer(M, "M", widths.size)
-    N_pilot = _integer(N_pilot, "N_pilot", 2)
-    k_values = _grid_values(k_grid, grid, "k_grid", 0)
-    m_values = _grid_values(m_grid, grid, "m_grid", 0)
-    lags = _grid_values(lag, grid, "lag", 1)
-    if np.any(m_values < k_values):
-        raise ValueError("m_grid must be at least k_grid at every grid point.")
+    k_values = np.broadcast_to(np.asarray(k_grid, dtype=int), grid.shape)
+    m_values = np.broadcast_to(np.asarray(m_grid, dtype=int), grid.shape)
+    lags = np.broadcast_to(np.asarray(lag, dtype=int), grid.shape)
 
-    evaluate = _make_E_lambda(X, y, hold_out)
     rng = np.random.default_rng(rng)
-
-    def sample_bin(index, size):
-        estimates = np.empty(size)
+    for index, count in enumerate(counts):
+        estimates = np.empty(count)
         cost = 0
-        for draw, lam in enumerate(rng.uniform(grid[index], grid[index + 1], size)):
+        for draw, lam in enumerate(rng.uniform(grid[index], grid[index + 1], count)):
             nearest = np.argmin(np.abs(grid - lam))
-            estimates[draw], run_cost = evaluate(
-                lam, k_values[nearest], m_values[nearest], lags[nearest], rng,
+            estimates[draw], run_cost = E_lambda(
+                lam, X, y, hold_out, k_values[nearest], m_values[nearest],
+                lag=lags[nearest], rng=rng,
             )
             cost += run_cost
-        return estimates, cost
+        yield estimates, cost
 
-    sigma = np.empty(widths.size)
+
+def estimate_sups_sigma(
+    X, y, hold_out, lambda_grid, k_grid, m_grid, *, N_pilot=10, rng=None,
+):
+    """Estimate each bin's standard deviation and return the pilot cost."""
+    counts = np.full(len(lambda_grid) - 1, N_pilot, dtype=int)
+    sigma = np.empty(counts.size)
     pilot_cost = 0
-    for index in range(widths.size):
-        estimates, cost = sample_bin(index, N_pilot)
+    for index, (estimates, cost) in enumerate(_sample_sups_bins(
+        X, y, hold_out, lambda_grid, counts, k_grid, m_grid, rng,
+    )):
         sigma[index] = estimates.std(ddof=1)
         pilot_cost += cost
+    return sigma, pilot_cost
 
-    budget = neyman_allocation(grid, sigma, M)
+
+def SUPS_estimator(
+    X, y, hold_out, lambda_grid, budget, k_grid, m_grid, lag=1, *,
+    rng=None, return_details=False,
+):
+    """Estimate the path integral using the supplied production counts per bin.
+
+    The lag can be a scalar or one value per lambda grid point. Each draw uses
+    the tuning values of the nearest grid point.
+    """
+    widths = np.diff(np.asarray(lambda_grid, dtype=float))
+    budget = np.asarray(budget, dtype=int)
+    if budget.shape != widths.shape or np.any(budget < 1):
+        raise ValueError("budget must contain a positive count per lambda interval.")
 
     bin_means = np.empty(widths.size)
     production_cost = 0
-    for index, count in enumerate(budget):
-        estimates, cost = sample_bin(index, count)
+    for index, (estimates, cost) in enumerate(_sample_sups_bins(
+        X, y, hold_out, lambda_grid, budget, k_grid, m_grid, rng, lag=lag,
+    )):
         bin_means[index] = estimates.mean()
         production_cost += cost
 
     estimate = float(widths @ bin_means)
-    total_cost = pilot_cost + production_cost
     if return_details:
-        return estimate, total_cost, {
+        return estimate, production_cost, {
             "budget": budget,
-            "sigma": sigma,
             "bin_means": bin_means,
-            "pilot_cost": pilot_cost,
             "production_cost": production_cost,
         }
-    return estimate, total_cost
+    return estimate, production_cost
