@@ -577,13 +577,33 @@ def compute_sups_full_loo_log_mse(
     X, y, lambda_grid, M_grid, nrep=100, *,
     N_pilot=10, n_tune=100, reference=None, rng=None,
 ):
-    """Estimate the mean negative LOO log score over all observations per repetition."""
+    """Estimate the MSE of the mean negative LOO score over all observations."""
     rng = np.random.default_rng(rng)
     indices = np.broadcast_to(np.arange(len(X)), (nrep, len(X)))
     return _compute_sups_loo_mse(
         X, y, lambda_grid, M_grid, indices, N_pilot, n_tune, reference, rng,
         show_index_progress=True,
     )
+
+
+def compute_sups_pointwise_loo_mse(
+    X, y, lambda_grid, M_grid, indices, nrep=100, *,
+    N_pilot=10, n_tune=100, reference=None, rng=None,
+):
+    """Estimate the MSE of the LOO log score for each selected index and budget."""
+    reference = reference_pgg_loo(X, y) if reference is None else np.asarray(reference, dtype=float)
+    runs, tuning_by_index = _compute_sups_loo_log_scores(
+        X, y, indices, lambda_grid, M_grid, nrep=nrep,
+        N_pilot=N_pilot, n_tune=n_tune, rng=rng,
+    )
+    runs["reference_score"] = reference[runs["index"].to_numpy(dtype=int)]
+    runs["squared_error"] = (runs["log_score"] - runs["reference_score"]) ** 2
+    summary = runs.groupby(["index", "M"], as_index=False).agg(
+        mse=("squared_error", "mean"),
+        mean_cost=("production_cost", "mean"),
+        reference_score=("reference_score", "first"),
+    )
+    return summary, runs, tuning_by_index
 
 
 def _compute_sups_loo_mse(
@@ -661,7 +681,16 @@ def _compute_sups_loo_mse(
 
 
 def plot_sups_loo_mse(summary):
-    """Plot MSE against mean production cost on logarithmic axes."""
+    """Plot MSE against mean production cost, separately by index if present."""
+    if "index" in summary:
+        return {
+            index: _plot_sups_loo_mse(index_summary)
+            for index, index_summary in summary.groupby("index")
+        }
+    return _plot_sups_loo_mse(summary)
+
+
+def _plot_sups_loo_mse(summary, *, method_column=None):
     plot_data = summary.loc[
         np.isfinite(summary["mean_cost"]) & (summary["mean_cost"] > 0)
         & np.isfinite(summary["mse"]) & (summary["mse"] > 0)
@@ -673,8 +702,11 @@ def plot_sups_loo_mse(summary):
         if min_exponent == max_exponent:
             max_exponent += 1
         cost_breaks = np.power(10.0, np.arange(min_exponent, max_exponent + 1))
+    mapping = p9.aes(x="mean_cost", y="mse")
+    if method_column is not None:
+        mapping = p9.aes(x="mean_cost", y="mse", color=method_column)
     plot = (
-        p9.ggplot(plot_data, p9.aes(x="mean_cost", y="mse"))
+        p9.ggplot(plot_data, mapping)
         + p9.scale_x_log10(breaks=cost_breaks, minor_breaks=[], expand=(0.05, 0, 0.55, 0))
         + p9.scale_y_log10()
         + p9.labs(x="Average cost", y="")
@@ -685,8 +717,40 @@ def plot_sups_loo_mse(summary):
             axis_title=p9.element_text(size=40),
         )
     )
+    if method_column is not None and not plot_data.empty:
+        lines = plot_data.groupby(method_column).filter(lambda group: len(group) > 1)
+        if not lines.empty:
+            plot += p9.geom_line(data=lines)
+        labels = {}
+        for method, data in plot_data.groupby(method_column, observed=True):
+            labels[method] = method
+            if data["mean_cost"].nunique() >= 2:
+                slope = np.polyfit(np.log10(data["mean_cost"]), np.log10(data["mse"]), 1)[0]
+                labels[method] = f"{method} (slope = {slope:.2f})"
+        return (
+            plot + p9.geom_point()
+            + p9.scale_color_manual(
+                values={"SUPS": "black", "Mixture IS": "#0072B2"}, labels=labels,
+            )
+            + p9.theme(
+                legend_position="inside",
+                legend_position_inside=(0.98, 0.98),
+                legend_justification_inside=(1, 1),
+                legend_title=p9.element_blank(),
+                legend_text=p9.element_text(size=25),
+            )
+        )
     if len(plot_data) > 1:
         plot += p9.geom_line(color="black")
+    if plot_data["mean_cost"].nunique() >= 2:
+        slope = np.polyfit(
+            np.log10(plot_data["mean_cost"]), np.log10(plot_data["mse"]), 1,
+        )[0]
+        endpoint = plot_data.sort_values("mean_cost").iloc[-1]
+        plot += p9.annotate(
+            "text", x=endpoint["mean_cost"] * 10**0.07, y=endpoint["mse"],
+            label=f"Slope = {slope:.2f}", ha="left", size=25,
+        )
     if len(plot_data):
         plot += p9.geom_point(color="black")
     else:
@@ -702,17 +766,28 @@ def compute_sups_loo_log_scores(
     M can be a single production budget or a sequence of budgets. Tuning and
     pilot draws are shared across budgets for each index.
     """
+    scores, _ = _compute_sups_loo_log_scores(
+        X, y, indices, lambda_grid, M, nrep=nrep, N_pilot=N_pilot, n_tune=n_tune, rng=rng,
+    )
+    return scores
+
+
+def _compute_sups_loo_log_scores(
+    X, y, indices, lambda_grid, M, *, nrep, N_pilot, n_tune, rng,
+):
     from experiments.CV_umcmc import SUPS_estimator, estimate_sups_sigma, tune_km_grid
     from unbiased_mcmc.SUPS import neyman_allocation
 
     rng = np.random.default_rng(rng)
     budgets = np.unique(np.atleast_1d(M))
     rows = []
+    tuning_by_index = {}
     for index in tqdm(sorted(set(indices)), desc="SUPS LOO", unit="index"):
         tuning = tune_km_grid(
             X, y, [index], lambda_grid, nrep=n_tune, rng=rng,
         )
         k_grid, m_grid = tuning["k_grid"], tuning["m_grid"]
+        tuning_by_index[index] = (k_grid, m_grid)
         sigma, pilot_cost = estimate_sups_sigma(
             X, y, [index], lambda_grid, k_grid, m_grid, N_pilot=N_pilot, rng=rng,
         )
@@ -729,9 +804,10 @@ def compute_sups_loo_log_scores(
                 ))
                 pilot_cost = 0
 
-    return pd.DataFrame(
+    scores = pd.DataFrame(
         rows, columns=["index", "M", "rep", "log_score", "pilot_cost", "production_cost"],
     )
+    return scores, tuning_by_index
 
 
 def plot_sups_loo_log_score_boxplots(scores, reference):
