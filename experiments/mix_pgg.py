@@ -30,6 +30,11 @@ def sample_mix_pgg(X, y, M, *, rng=None):
 def compute_mix_pgg_loo_log_scores(X, y, M, *, rng=None):
     """Return one log-LOO score per observation using the second half of a chain."""
     draws = sample_mix_pgg(X, y, M, rng=rng)[M // 2:]
+    return mix_loo_log_scores_from_draws(X, y, draws)
+
+
+def mix_loo_log_scores_from_draws(X, y, draws):
+    """Evaluate the same mixture IS estimator for draws from any sampler."""
     signed_X = (1 - 2 * np.asarray(y, dtype=float))[:, None] * np.asarray(X, dtype=float)
     # Contract over the few coefficients directly, without calling BLAS matmul.
     signed_logits = np.einsum("sp,ip->si", draws, signed_X)

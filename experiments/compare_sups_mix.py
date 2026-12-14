@@ -91,16 +91,25 @@ def plot_sups_mix_loo_mse(summary):
 
 def plot_sups_mix_loo_boxplots(runs):
     """Compare pointwise log-LOO errors with side-by-side boxes for each index."""
+    plot = _plot_loo_error_boxplots(
+        runs.assign(error=runs["log_score"] - runs["reference_score"]),
+        methods=("SUPS", "Mixture IS"),
+    )
+    if runs["M"].nunique() > 1:
+        plot += p9.facet_wrap("~M", labeller="label_both")
+    return plot
+
+
+def _plot_loo_error_boxplots(runs, methods, *, labels=True):
     plot_data = runs.assign(
         index=pd.Categorical(runs["index"], ordered=True),
-        method=pd.Categorical(runs["method"], categories=["SUPS", "Mixture IS"]),
-        error=runs["log_score"] - runs["reference_score"],
+        method=pd.Categorical(runs["method"], categories=methods),
     )
-    plot = (
+    return (
         p9.ggplot(plot_data, p9.aes(x="index", y="error", fill="method"))
         + p9.geom_hline(yintercept=0, linetype="dashed", size=0.5)
         + _HatchedMixtureBoxplot(width=0.7, position="dodge", color="black", size=0.5)
-        + p9.scale_fill_manual(values={"SUPS": "white", "Mixture IS": _MIXTURE_BLUE})
+        + p9.scale_fill_manual(values=dict(zip(methods, ("white", _MIXTURE_BLUE))), labels=labels)
         + p9.labs(x="Index", y="")
         + p9.theme_classic(base_size=15)
         + p9.theme(
@@ -114,6 +123,3 @@ def plot_sups_mix_loo_boxplots(runs):
             legend_text=p9.element_text(size=25),
         )
     )
-    if runs["M"].nunique() > 1:
-        plot += p9.facet_wrap("~M", labeller="label_both")
-    return plot

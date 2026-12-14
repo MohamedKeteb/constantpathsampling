@@ -690,7 +690,7 @@ def plot_sups_loo_mse(summary):
     return _plot_sups_loo_mse(summary)
 
 
-def _plot_sups_loo_mse(summary, *, method_column=None):
+def _plot_sups_loo_mse(summary, *, method_column=None, method_colors=None):
     plot_data = summary.loc[
         np.isfinite(summary["mean_cost"]) & (summary["mean_cost"] > 0)
         & np.isfinite(summary["mse"]) & (summary["mse"] > 0)
@@ -718,6 +718,8 @@ def _plot_sups_loo_mse(summary, *, method_column=None):
         )
     )
     if method_column is not None and not plot_data.empty:
+        if method_colors is None:
+            method_colors = {"SUPS": "black", "Mixture IS": "#0072B2"}
         lines = plot_data.groupby(method_column).filter(lambda group: len(group) > 1)
         if not lines.empty:
             plot += p9.geom_line(data=lines)
@@ -730,7 +732,7 @@ def _plot_sups_loo_mse(summary, *, method_column=None):
         return (
             plot + p9.geom_point()
             + p9.scale_color_manual(
-                values={"SUPS": "black", "Mixture IS": "#0072B2"}, labels=labels,
+                values=method_colors, labels=labels,
             )
             + p9.theme(
                 legend_position="inside",
